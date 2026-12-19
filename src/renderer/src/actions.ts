@@ -7,8 +7,8 @@ const api = (): typeof window.speaky => window.speaky
 export function requestStartInterview(): void {
   const s = getState().settings
   if (!s?.hasApiKey) {
-    showError('Add your Gemini API key in Settings first.')
     setState({ panel: 'settings' })
+    showError('Add your Gemini API key in Settings first.')
     return
   }
   setState({ consentOpen: true })
@@ -22,7 +22,7 @@ export async function confirmStartInterview(): Promise<void> {
     showError(res.error ?? 'Could not start the session.')
     return
   }
-  setState({ transcript: [], answers: [], endedSessionId: null, tab: s?.autoMode ? 'answers' : 'transcript', panel: null, snip: null })
+  setState({ transcript: [], answers: [], endedSessionId: null, panel: null, snip: null })
   await startCapture({ system: true, mic: true, micDeviceId: s?.micDeviceId ?? 'default', onError: showError })
 }
 
@@ -45,7 +45,7 @@ export async function startPracticeSession(role: string): Promise<boolean> {
 }
 
 export async function answerNow(): Promise<void> {
-  setState({ tab: 'answers', panel: null })
+  setState({ panel: null })
   await api().session.answerNow()
 }
 

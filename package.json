@@ -7,6 +7,9 @@
   "author": "SpeakyHelp",
   "license": "UNLICENSED",
   "private": true,
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "dev": "electron-vite dev",
     "build": "npm run typecheck && electron-vite build",

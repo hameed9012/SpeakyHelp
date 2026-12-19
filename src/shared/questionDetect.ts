@@ -101,55 +101,104 @@ export function isDuplicate(question: string, previous: string[], threshold = 0.
   return previous.some((p) => similarity(question, p) >= threshold)
 }
 
+/** What the interviewer said in one turn, and the question in it (for display and de-duplication). */
+export interface InterviewerTurn {
+  /** everything they said since the last answer was triggered, so asides and multi-part questions keep their context */
+  turn: string
+  /** the question part, shown as the answer card's title */
+  question: string
+}
+
 /**
- * Auto Mode question detector. Feed it interviewer transcript text and voice activity,
- * call tick() regularly; it returns a question once the interviewer has been quiet for SILENCE_MS.
+ * Auto Mode question detector.
+ *
+ * "Silence" is measured from the transcription, not from audio volume: while the interviewer is
+ * talking, live (interim) text keeps changing; once it stops changing for `silenceMs` they are done.
+ * Background noise on a call (line hiss, music, a fan) produces no words, so it can never hold an
+ * answer back the way a volume threshold did.
  */
 export class QuestionDetector {
-  private pending = ''
+  /** finalized interviewer text since the last trigger */
+  private finals = ''
+  /** current partial segment, replaced on every update */
+  private interim = ''
   private lastActivity = 0
   private answered: string[] = []
+  private lastTurn: InterviewerTurn | null = null
 
   constructor(private silenceMs = SILENCE_MS) {}
 
+  /** A finalized piece of interviewer speech. */
   addText(text: string, now: number): void {
-    if (!text) return
-    this.pending = (this.pending + ' ' + text).replace(/\s+/g, ' ').trim()
+    if (!text.trim()) return
+    this.finals = (this.finals + ' ' + text).replace(/\s+/g, ' ').trim()
+    this.interim = ''
     this.lastActivity = now
   }
 
-  voice(now: number): void {
+  /** A partial hypothesis for the segment being spoken right now: they are still talking. */
+  setInterim(text: string, now: number): void {
+    const t = text.replace(/\s+/g, ' ').trim()
+    if (t === this.interim) return
+    this.interim = t
     this.lastActivity = now
   }
 
   get pendingText(): string {
-    return this.pending
+    return `${this.finals} ${this.interim}`.trim()
   }
 
-  /** Returns a question to answer, or null. Clears pending text once silence is reached. */
-  tick(now: number): string | null {
-    if (!this.pending) return null
-    if (now - this.lastActivity < this.silenceMs) return null
-    const text = this.pending
-    this.pending = ''
+  /** Returns the interviewer's turn once they've been quiet long enough and it contains a question. */
+  tick(now: number): InterviewerTurn | null {
+    const quiet = now - this.lastActivity
+    if (quiet < this.silenceMs) return null
+    // normally the final text is in by now; if it is late, use the partial text rather than keep waiting
+    const useInterim = this.interim !== '' && (this.finals === '' || quiet >= this.silenceMs + INTERIM_GRACE_MS)
+    if (this.interim && !useInterim && quiet < this.silenceMs + INTERIM_GRACE_MS) return null
+    const text = useInterim ? this.pendingText : this.finals
+    if (!text) return null
+    this.finals = ''
+    this.interim = ''
     if (!isLikelyQuestion(text)) return null
-    const q = extractQuestion(text)
-    if (isDuplicate(q, this.answered)) return null
-    this.answered.push(q)
-    return q
+    const question = extractQuestion(text)
+    if (isDuplicate(question, this.answered)) return null
+    this.answered.push(question)
+    this.lastTurn = { turn: text, question }
+    return this.lastTurn
   }
 
-  /** Manual trigger: take whatever is pending (or the fallback) and mark it answered. */
-  takeForManual(fallback: string): string {
-    const text = (this.pending || fallback).trim()
-    this.pending = ''
-    if (text) this.answered.push(extractQuestion(text))
-    return text ? extractQuestion(text) : ''
+  /**
+   * Manual trigger (Ctrl+Enter): what the interviewer has said since the last answer, or, if
+   * nothing new, the last question again, or failing that their last line.
+   */
+  takeForManual(fallbackLine: string): InterviewerTurn | null {
+    const pending = this.pendingText
+    if (pending) {
+      this.finals = ''
+      this.interim = ''
+      // just a nudge or interruption ("go on", "sorry, carry on"): it's still about the last question
+      if (this.lastTurn && !isLikelyQuestion(pending)) {
+        this.lastTurn = { turn: `${this.lastTurn.turn} … ${pending}`, question: this.lastTurn.question }
+        return this.lastTurn
+      }
+      const question = extractQuestion(pending)
+      this.answered.push(question)
+      this.lastTurn = { turn: pending, question }
+      return this.lastTurn
+    }
+    if (this.lastTurn) return this.lastTurn
+    const line = fallbackLine.trim()
+    return line ? { turn: line, question: extractQuestion(line) } : null
   }
 
   reset(): void {
-    this.pending = ''
+    this.finals = ''
+    this.interim = ''
     this.answered = []
     this.lastActivity = 0
+    this.lastTurn = null
   }
 }
+
+/** If the final text for a segment hasn't arrived this long after the partial stopped changing, use the partial. */
+const INTERIM_GRACE_MS = 1200

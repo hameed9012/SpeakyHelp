@@ -3,12 +3,24 @@ import { join } from 'path'
 import { promises as fs } from 'fs'
 import { clearApiKey, getApiKey, loadDotEnv, loadSettings, saveSettings, setApiKey } from './settings'
 import { SessionStore } from './sessionStore'
-import { GeminiLLM, GeminiTranscription } from './providers/gemini'
+import { GeminiLLM, GeminiTranscription, KEY_REJECTED, MODEL_NOT_FOUND } from './providers/gemini'
 import { SessionController } from './services/sessionController'
 import { captureDisplayOf, SnipController } from './services/capture'
 import { extractResumeText } from './services/resume'
 import { sessionToMarkdown, sessionToText } from '../shared/markdown'
 import type { Settings, ShortcutAction, ShortcutResult, SnipRect, Speaker } from '../shared/types'
+import tls from 'tls'
+
+// Trust the Windows certificate store too, not just Node's bundled CA list. Antivirus HTTPS
+// scanning (Avast/AVG Web Shield, Kaspersky, ESET), corporate proxies and some VPNs re-sign
+// traffic with a root that only Windows knows; without this every Gemini call fails with
+// "unable to verify the first certificate".
+try {
+  const system = tls.getCACertificates('system')
+  if (system.length) tls.setDefaultCACertificates([...new Set([...tls.getCACertificates('default'), ...system])])
+} catch (err) {
+  console.warn('[tls] could not load Windows certificates:', (err as Error).message)
+}
 
 loadDotEnv(process.cwd())
 // test hook: isolate profile data (used by the self-test)
@@ -16,12 +28,21 @@ if (process.env.SPEAKY_USERDATA) app.setPath('userData', process.env.SPEAKY_USER
 
 const isDev = !app.isPackaged && !!process.env['ELECTRON_RENDERER_URL']
 const PRELOAD = join(__dirname, '../preload/index.js')
-const EXPANDED_MIN = { width: 360, height: 420 }
-const PILL = { width: 252, height: 52 }
+const EXPANDED_MIN = { width: 520, height: 300 }
+const DEFAULT_SIZE = { width: 940, height: 600 }
+const PILL = { width: 300, height: 52 }
+/** live overlay: just the command bar when nothing has been said yet */
+const LIVE_MIN_HEIGHT = 64
 
 let win: BrowserWindow | null = null
 let collapsed = false
 let expandedBounds: Electron.Rectangle | null = null
+/** the size before the resize button made the window large; null = normal size */
+let normalBounds: Electron.Rectangle | null = null
+let clickThrough = false
+/** 'setup' = the full settings sheet; 'live' = bar + feed on a see-through window sized to its content */
+let layout: 'setup' | 'live' = 'setup'
+let setupHeight = DEFAULT_SIZE.height
 let shortcutStatus: ShortcutResult[] = []
 let pendingSnip: NativeImage | null = null
 
@@ -55,19 +76,20 @@ function loadRenderer(w: BrowserWindow, page: 'index' | 'snip', query: Record<st
 function createWindow(): void {
   const s = loadSettings()
   const wa = screen.getPrimaryDisplay().workArea
-  const width = 460
-  const height = 680
+  const width = Math.min(DEFAULT_SIZE.width, wa.width - 32)
+  const height = Math.min(DEFAULT_SIZE.height, wa.height - 32)
+  // a strip across the top middle of the screen: short eye movement from the camera to the answer
   win = new BrowserWindow({
     width,
     height,
-    x: wa.x + wa.width - width - 24,
-    y: wa.y + 24,
+    x: Math.round(wa.x + (wa.width - width) / 2),
+    y: wa.y + 12,
     minWidth: PILL.width,
     minHeight: PILL.height,
     frame: false,
     transparent: true,
     resizable: true,
-    alwaysOnTop: true,
+    alwaysOnTop: s.alwaysOnTop,
     skipTaskbar: false,
     show: false,
     title: 'SpeakyHelp',
@@ -81,7 +103,7 @@ function createWindow(): void {
     }
   })
   // NOTE: deliberately a normal, capturable window. No content protection of any kind.
-  win.setAlwaysOnTop(true, 'floating')
+  win.setAlwaysOnTop(s.alwaysOnTop, 'floating')
   win.setOpacity(s.opacity)
   win.once('ready-to-show', () => win?.show())
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -139,14 +161,14 @@ function setCollapsed(next: boolean): boolean {
   if (collapsed) {
     expandedBounds = win.getBounds()
     win.setMinimumSize(PILL.width, PILL.height)
-    win.setBounds({ x: expandedBounds.x + expandedBounds.width - PILL.width, y: expandedBounds.y, ...PILL })
+    win.setBounds({ x: expandedBounds.x, y: expandedBounds.y, ...PILL })
     win.setResizable(false)
   } else {
     win.setResizable(true)
-    const b = expandedBounds ?? { ...win.getBounds(), width: 460, height: 680 }
+    const b = expandedBounds ?? { ...win.getBounds(), ...DEFAULT_SIZE }
     const cur = win.getBounds()
-    win.setBounds({ x: cur.x + cur.width - b.width, y: cur.y, width: b.width, height: b.height })
-    win.setMinimumSize(EXPANDED_MIN.width, EXPANDED_MIN.height)
+    win.setBounds({ x: cur.x, y: cur.y, width: b.width, height: b.height })
+    win.setMinimumSize(EXPANDED_MIN.width, layout === 'live' ? LIVE_MIN_HEIGHT : EXPANDED_MIN.height)
   }
   send('ev:collapsed', collapsed)
   return collapsed
@@ -255,6 +277,7 @@ function registerIpc(): void {
   ipcMain.handle('settings:set', async (_e, patch: Partial<Settings>) => {
     const s = await saveSettings(patch)
     if (patch.opacity !== undefined) win?.setOpacity(Math.min(1, Math.max(0.3, patch.opacity)))
+    if (patch.alwaysOnTop !== undefined) win?.setAlwaysOnTop(patch.alwaysOnTop, 'floating')
     if (patch.shortcuts) registerShortcuts()
     return settingsPayload(s)
   })
@@ -266,13 +289,22 @@ function registerIpc(): void {
       return { ok: false, error: (err as Error).message }
     }
   })
+  ipcMain.handle('settings:listModels', async () => {
+    try {
+      return { ok: true, models: await llm.listModels() }
+    } catch (err) {
+      return { ok: false, error: (err as Error).message }
+    }
+  })
   ipcMain.handle('settings:testApiKey', async (_e, key?: string) => {
     try {
       const probe = key ? new GeminiLLM(() => key) : llm
       await probe.test(loadSettings().models.text)
       return { ok: true }
     } catch (err) {
-      return { ok: false, error: (err as Error).message }
+      const msg = (err as Error).message
+      // The user is looking at the key field already (onboarding or Settings), so don't send them to Settings.
+      return { ok: false, error: msg.replace(' Check it in Settings.', ' Check that you copied the whole key.') }
     }
   })
   ipcMain.handle('settings:clearApiKey', () => clearApiKey())
@@ -297,10 +329,13 @@ function registerIpc(): void {
     if (!controller.current) {
       // fail fast with a clear message on a bad key instead of a silent transcript
       try {
-        await llm.test(loadSettings().models.text)
+        // never hold up the start for long: if the check is slow, start anyway
+        await Promise.race([llm.test(loadSettings().models.text), new Promise((r) => setTimeout(r, 8000))])
       } catch (err) {
+        // Only a bad key or a wrong model name should stop the session; anything temporary
+        // (overload, rate limit, network blip) must not keep the user from starting.
         const m = (err as Error).message
-        if (m.includes('API key') || m.includes('model')) return { ok: false, error: m }
+        if (m.startsWith(KEY_REJECTED) || m.startsWith(MODEL_NOT_FOUND)) return { ok: false, error: m }
       }
     }
     const s = controller.start(mode, role)
@@ -312,6 +347,10 @@ function registerIpc(): void {
     controller.audio(speaker, Buffer.from(pcm), rms)
   })
   ipcMain.handle('session:answerNow', () => controller.answerNow())
+  ipcMain.handle('session:ask', (_e, text: string) => controller.askTyped(String(text ?? '')))
+  ipcMain.on('session:setAiHears', (_e, speaker: Speaker, on: boolean) => {
+    if (speaker === 'interviewer' || speaker === 'me') controller.setAiHears(speaker, !!on)
+  })
   ipcMain.on('session:reportError', (_e, m: string) => console.error('[renderer error]', m))
 
   ipcMain.handle('screen:capture', () => takeScreenshot())
@@ -356,6 +395,64 @@ function registerIpc(): void {
   ipcMain.handle('practice:feedback', (_e, answer: string) => controller.practiceFeedback(answer))
 
   ipcMain.handle('win:toggleCollapse', () => setCollapsed(!collapsed))
+  // the resize button: toggle between the size you had and a large window on the same display
+  ipcMain.handle('win:toggleLarge', () => {
+    if (!win || collapsed) return normalBounds !== null
+    if (normalBounds) {
+      const back = normalBounds
+      normalBounds = null
+      const cur = win.getBounds()
+      win.setBounds({ ...back, height: layout === 'live' ? cur.height : back.height })
+      send('ev:large', false)
+      return false
+    }
+    const b = win.getBounds()
+    normalBounds = b
+    const wa = screen.getDisplayMatching(b).workArea
+    const width = Math.min(wa.width - 16, Math.max(Math.round(b.width * 1.3), Math.round(wa.width * 0.7)))
+    // the live overlay sizes its own height to the content; only the setup sheet gets taller
+    const height = layout === 'live' ? b.height : Math.min(wa.height - 16, Math.max(b.height, Math.round(wa.height * 0.85)))
+    const x = Math.min(Math.max(wa.x + 8, b.x), wa.x + wa.width - width - 8)
+    const y = Math.min(Math.max(wa.y + 8, b.y), wa.y + wa.height - height - 8)
+    win.setBounds({ x, y, width, height })
+    send('ev:large', true)
+    return true
+  })
+  ipcMain.on('win:setClickThrough', (_e, on: boolean) => {
+    clickThrough = !!on
+    // forward: the page still gets mouse moves, so it can switch capture back on over the bar
+    win?.setIgnoreMouseEvents(clickThrough, { forward: true })
+  })
+  // the page decides: with click-through on, everything but the bar; in the live overlay, the
+  // see-through gaps between bubbles. forward keeps mouse moves coming so it can switch back.
+  ipcMain.on('win:ignoreMouse', (_e, ignore: boolean) => {
+    win?.setIgnoreMouseEvents(!!ignore, { forward: true })
+  })
+  ipcMain.on('win:layout', (_e, next: 'setup' | 'live') => {
+    if (!win || next === layout) return
+    layout = next
+    if (collapsed) {
+      // back from the pill later: open at the setup size, not the short overlay height
+      if (next === 'setup' && expandedBounds) expandedBounds = { ...expandedBounds, height: Math.max(EXPANDED_MIN.height, setupHeight) }
+      return
+    }
+    const b = win.getBounds()
+    if (next === 'live') {
+      setupHeight = b.height
+      win.setMinimumSize(EXPANDED_MIN.width, LIVE_MIN_HEIGHT)
+    } else {
+      win.setIgnoreMouseEvents(clickThrough, { forward: true })
+      win.setMinimumSize(EXPANDED_MIN.width, EXPANDED_MIN.height)
+      win.setBounds({ ...b, height: Math.max(EXPANDED_MIN.height, setupHeight) })
+    }
+  })
+  ipcMain.on('win:fitHeight', (_e, h: number) => {
+    if (!win || collapsed || layout !== 'live') return
+    const b = win.getBounds()
+    const wa = screen.getDisplayMatching(b).workArea
+    const height = Math.max(LIVE_MIN_HEIGHT, Math.min(Math.ceil(h), wa.y + wa.height - b.y - 8))
+    if (height !== b.height) win.setBounds({ ...b, height })
+  })
   ipcMain.on('win:setOpacity', (_e, v: number) => win?.setOpacity(Math.min(1, Math.max(0.3, v))))
   ipcMain.on('win:resizeTo', (_e, w: number, h: number) => {
     if (!win || collapsed) return

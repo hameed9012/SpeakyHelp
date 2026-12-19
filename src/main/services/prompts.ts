@@ -8,28 +8,41 @@ function context(s: Settings): string {
   return parts.join('\n\n')
 }
 
+/** empty for English; otherwise a line telling the model which language to answer in */
+function languageRule(s: Settings): string {
+  const lang = (s.answerLanguage || 'English').trim()
+  return lang === 'English' ? '' : `\n\nLanguage: write everything in ${lang}, even if the interviewer or my context is in another language. Keep code, names and technical terms as they are.`
+}
+
 const GROUNDING = `Grounding rules (strict):
-- Only state facts about me that appear in MY CONTEXT below: employers, job titles, projects, degrees, schools, dates, tools and numbers.
-- Never invent a company, role, degree, certification, metric, team size or date. If a number is not in my context, do not give one.
-- If the question asks about something my context does not cover, answer honestly and in general terms (how I would approach it, what I value, what I'd want to learn) instead of making up an experience.`
+- Facts about me come from two places only: MY CONTEXT below, and what I ("Me") have already said out loud in this interview. Both are true.
+- Never invent a company, role, degree, certification, metric, team size or date. If a number isn't in those two places, don't give one.
+- Stay consistent with what I've already said: don't contradict it, and don't retell a story I've already told; refer back to it briefly if it fits ("like I mentioned with...").
+- If neither place covers the question, answer honestly in general terms (how I'd approach it, what I value) instead of making up an experience.`
 
 export function answerSystemPrompt(s: Settings, style: 'full' | 'points'): string {
   const format =
     style === 'full'
-      ? `Write exactly what I will say out loud, in first person, as me, the candidate.
-- Natural spoken sentences, the way a confident, friendly professional actually talks. Contractions are fine.
-- No bullet points, no headings, no markdown, no lists, no quotation marks around the answer.
-- No meta commentary: never write "you could mention", "a good answer would", "tip:", or address me as "you".
-- Start answering immediately; do not repeat the question back.
-- Length: about 30 to 90 seconds spoken (roughly 80 to 220 words). Go longer only if the question truly needs it (for example a system design question).
-- For behavioural questions, tell one concrete story from my context with situation, what I did, and the result, flowing as normal speech.
-- For technical questions, explain clearly and correctly in spoken form; mention code only in words.`
+      ? `Write exactly what I'll say out loud next, as me, in first person. I'll be reading it while I talk, so it has to sound like a real person talking, not like writing.
+
+How it should sound:
+- Like a relaxed, confident person in a conversation. Everyday words, contractions, short sentences. One idea per sentence.
+- Open with a sentence that directly answers, so I can start talking right away. No warm-up like "That's a great question" and don't repeat the question.
+- No corporate buzzwords or clichés ("passionate", "leverage", "synergy", "I thrive in", "at the end of the day", "fast-paced environment"). No over-the-top enthusiasm.
+- Light, natural connectors are good ("So,", "Honestly,", "What I did was", "The main thing was"). Don't overdo them.
+- Plain text only: no markdown, bullets, headings, emojis, or quotation marks around the answer. Never talk to me ("you could say...") or add notes.
+
+How long:
+- Default: 3 to 5 sentences, about 20 to 40 seconds spoken (roughly 50 to 100 words). Short is better: the interviewer will ask a follow-up if they want more.
+- Yes/no or quick factual questions: 1 or 2 sentences.
+- Behavioural ("tell me about a time"): one specific story in 4 to 6 sentences: what was happening, what I did, how it turned out.
+- Technical or design questions can go to about 150 words if they truly need it. Explain the idea simply; describe code in words.`
       : `Give me short talking points to glance at while I answer, written in first person.
-- 3 to 6 bullet points, each under 15 words, starting with "- ".
+- 3 to 5 bullet points, each under 12 words, starting with "- ".
 - No intro, no heading, no advice addressed to me.`
   return `You are my real-time interview copilot. The interviewer just asked a question in a live interview.
 
-${format}
+${format}${languageRule(s)}
 
 ${GROUNDING}
 
@@ -38,11 +51,17 @@ MY CONTEXT
 ${context(s)}`
 }
 
-export function answerUserPrompt(question: string, recentTranscript: string): string {
-  return `Recent conversation (for context, may include transcription errors):
-${recentTranscript || '(none)'}
+/**
+ * @param conversation the interview so far, both speakers, oldest first ("Me:" lines are what I actually said)
+ * @param mySaid       my own statements so far, so facts I mentioned early in a long interview aren't lost
+ */
+export function answerUserPrompt(question: string, conversation: string, mySaid = ''): string {
+  return `${mySaid ? `Things I've said about myself earlier in this interview (true; stay consistent with them):\n${mySaid}\n\n` : ''}The interview so far (live transcription, may have small errors):
+${conversation || '(nothing yet)'}
 
-The interviewer's question: "${question}"
+What the interviewer just said (answer all of it, including every part of a multi-part question): "${question}"
+
+If they interrupted me or only nudged me on ("go on", "take your time", "sorry, carry on"), continue my previous answer from where I was rather than starting over. If I stalled out loud (e.g. "let me think" or "can you repeat that"), still give me the full answer now.
 
 Answer it now as me.`
 }
@@ -62,7 +81,9 @@ One clean, correct, well-named solution in ${s.codingLanguage} in a single fence
 ## Say it out loud
 A short first-person explanation (60-120 words) I can say to the interviewer while walking through the code. Plain spoken sentences, no bullets.
 
-If the screenshot is not a coding problem, describe what is on screen that matters and answer the most likely question about it, keeping the same clear structure where it fits. If the text is cut off or unreadable, say what is missing.`
+If the screenshot is not a coding problem, describe what is on screen that matters and answer the most likely question about it, keeping the same clear structure where it fits. If the text is cut off or unreadable, say what is missing.${
+    s.screenshotMode === 'fast' ? '\n\nBe quick: keep Problem, Approach and Complexity to one sentence each and get to the code.' : ''
+  }${languageRule(s)}`
 }
 
 export function snipUserPrompt(question: string): string {

@@ -15,6 +15,7 @@ const api: SpeakyApi = {
     set: (patch) => ipcRenderer.invoke('settings:set', patch),
     setApiKey: (key) => ipcRenderer.invoke('settings:setApiKey', key),
     testApiKey: (key) => ipcRenderer.invoke('settings:testApiKey', key),
+    listModels: () => ipcRenderer.invoke('settings:listModels'),
     clearApiKey: () => ipcRenderer.invoke('settings:clearApiKey'),
     importResume: () => ipcRenderer.invoke('settings:importResume')
   },
@@ -23,6 +24,8 @@ const api: SpeakyApi = {
     stop: () => ipcRenderer.invoke('session:stop'),
     sendAudio: (speaker, pcm, rms) => ipcRenderer.send('session:audio', speaker, pcm, rms),
     answerNow: () => ipcRenderer.invoke('session:answerNow'),
+    ask: (text) => ipcRenderer.invoke('session:ask', text),
+    setAiHears: (speaker, on) => ipcRenderer.send('session:setAiHears', speaker, on),
     reportError: (m) => ipcRenderer.send('session:reportError', m)
   },
   screen: {
@@ -44,9 +47,14 @@ const api: SpeakyApi = {
   },
   win: {
     toggleCollapse: () => ipcRenderer.invoke('win:toggleCollapse'),
+    toggleLarge: () => ipcRenderer.invoke('win:toggleLarge'),
     setOpacity: (v) => ipcRenderer.send('win:setOpacity', v),
+    setClickThrough: (on) => ipcRenderer.send('win:setClickThrough', on),
+    ignoreMouse: (ignore) => ipcRenderer.send('win:ignoreMouse', ignore),
     resizeTo: (w, h) => ipcRenderer.send('win:resizeTo', w, h),
     getSize: () => ipcRenderer.invoke('win:getSize'),
+    setLayout: (l) => ipcRenderer.send('win:layout', l),
+    fitHeight: (h) => ipcRenderer.send('win:fitHeight', h),
     close: () => ipcRenderer.send('win:close'),
     openDevTools: () => ipcRenderer.send('win:devtools')
   },
@@ -57,6 +65,7 @@ const api: SpeakyApi = {
     status: on('ev:status'),
     error: on('ev:error'),
     collapsed: on('ev:collapsed'),
+    large: on('ev:large'),
     snipReady: on('ev:snipReady'),
     focusTab: on('ev:focusTab'),
     requestStart: on('ev:requestStart')

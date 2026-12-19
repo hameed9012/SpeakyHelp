@@ -10,8 +10,8 @@ import type {
   StreamState,
   TranscriptEntry
 } from '../../shared/types'
-import { QuestionDetector } from '../../shared/questionDetect'
-import { VOICE_RMS } from '../../shared/config'
+import { QuestionDetector, type InterviewerTurn } from '../../shared/questionDetect'
+import { isNoise, stripFillers } from '../../shared/noise'
 import type { ChatMessage, LLMProvider, TranscriptionProvider, TranscriptionStream } from '../providers/types'
 import type { SessionStore } from '../sessionStore'
 import { answerSystemPrompt, answerUserPrompt, codingSystemPrompt, practiceSystemPrompt, snipUserPrompt, summarySystemPrompt } from './prompts'
@@ -27,6 +27,10 @@ export interface ControllerEvents {
 const LABEL: Record<Speaker, string> = { interviewer: 'Interviewer', me: 'Me' }
 /** a new transcript line starts after this much quiet from the same speaker */
 const LINE_GAP_MS = 2500
+/** Transcript lines (both speakers) sent with every answer request. */
+const RECENT_LINES = 40
+/** Cap for my older statements carried forward from earlier in the interview. */
+const MY_SAID_MAX_CHARS = 4000
 
 export function newSessionId(now = new Date()): string {
   const p = (n: number): string => String(n).padStart(2, '0')
@@ -37,14 +41,18 @@ export class SessionController {
   private session: SessionData | null = null
   private streams: Partial<Record<Speaker, TranscriptionStream>> = {}
   private streamState: Record<Speaker, StreamState> = { interviewer: 'off', me: 'off' }
-  private openLine: Partial<Record<Speaker, { entry: TranscriptEntry; last: number }>> = {}
+  private openLine: Partial<Record<Speaker, { entry: TranscriptEntry; last: number; final: string }>> = {}
   private detector = new QuestionDetector()
   private ticker: NodeJS.Timeout | null = null
   private saveTimer: NodeJS.Timeout | null = null
   private history: ChatMessage[] = []
   private practiceHistory: ChatMessage[] = []
-  private answering: AbortController | null = null
+  /** answers still streaming; each finishes on its own (a newer question never cancels an older answer) */
+  private answering = new Set<AbortController>()
+  private inflightQuestions = new Set<string>()
   private lastErrorAt: Record<string, number> = {}
+  /** per side: are its words sent to the AI? Transcription and saving carry on either way. */
+  private aiHears: Record<Speaker, boolean> = { interviewer: true, me: true }
 
   constructor(
     private llm: LLMProvider,
@@ -64,7 +72,8 @@ export class SessionController {
       sessionId: this.session?.id ?? null,
       startedAt: this.session?.startedAt ?? null,
       mode: this.session?.mode ?? null,
-      streams: { ...this.streamState }
+      streams: { ...this.streamState },
+      aiHears: { ...this.aiHears }
     }
   }
 
@@ -88,6 +97,7 @@ export class SessionController {
     this.history = []
     this.practiceHistory = []
     this.openLine = {}
+    this.aiHears = { interviewer: true, me: true }
     this.ticker = setInterval(() => this.tick(), 250)
     this.emitStatus()
     this.scheduleSave()
@@ -101,6 +111,7 @@ export class SessionController {
     this.ticker = null
     for (const sp of Object.keys(this.streams) as Speaker[]) this.streams[sp]?.close()
     this.streams = {}
+    this.answering.forEach((c) => c.abort())
     this.streamState = { interviewer: 'off', me: 'off' }
     s.endedAt = Date.now()
     this.session = null
@@ -110,15 +121,28 @@ export class SessionController {
     return s.id
   }
 
+  /**
+   * Stop (or resume) giving the AI one side of the conversation. The words are still transcribed,
+   * shown and saved, so the final transcript and summary have everything.
+   */
+  setAiHears(speaker: Speaker, on: boolean): void {
+    if (this.aiHears[speaker] === on) return
+    this.aiHears[speaker] = on
+    // the next words start a new line carrying the new state
+    this.closeLine(speaker)
+    if (speaker === 'interviewer' && !on) this.detector.reset()
+    this.emitStatus()
+  }
+
   /* ---------------- audio + transcription ---------------- */
 
   audio(speaker: Speaker, pcm: Buffer, rms: number): void {
     if (!this.session) return
-    if (speaker === 'interviewer' && rms > VOICE_RMS) this.detector.voice(Date.now())
     let stream = this.streams[speaker]
     if (!stream) {
       stream = this.stt.createStream(LABEL[speaker], {
         onText: (t) => this.onText(speaker, t),
+        onInterim: (t) => this.onInterim(speaker, t),
         onTurnEnd: () => this.closeLine(speaker),
         onState: (st, detail) => {
           this.streamState[speaker] = st
@@ -131,47 +155,93 @@ export class SessionController {
     stream.send(pcm)
   }
 
-  private onText(speaker: Speaker, text: string): void {
-    if (!this.session) return
-    const now = Date.now()
+  private lineFor(speaker: Speaker, now: number): { entry: TranscriptEntry; last: number; final: string } {
     let line = this.openLine[speaker]
     if (line && now - line.last > LINE_GAP_MS) {
       this.closeLine(speaker)
       line = undefined
     }
     if (!line) {
-      const entry: TranscriptEntry = { id: randomUUID(), speaker, text: '', ts: now }
-      this.session.transcript.push(entry)
-      line = { entry, last: now }
+      const entry: TranscriptEntry = { id: randomUUID(), speaker, text: '', ts: now, ...(this.aiHears[speaker] ? {} : { offAi: true }) }
+      this.session!.transcript.push(entry)
+      line = { entry, last: now, final: '' }
       this.openLine[speaker] = line
     }
+    return line
+  }
+
+  private onText(speaker: Speaker, text: string): void {
+    if (!this.session) return
+    const now = Date.now()
+    const line = this.lineFor(speaker, now)
     // Live API sends word pieces with their own leading spaces; join carefully
-    line.entry.text = (line.entry.text + text).replace(/\s+/g, ' ').trimStart()
+    line.final = (line.final + text).replace(/\s+/g, ' ').trimStart()
+    line.entry.text = line.final
     line.last = now
     this.ev.transcript({ ...line.entry })
-    if (speaker === 'interviewer') this.detector.addText(text, now)
+    if (speaker === 'interviewer' && !line.entry.offAi) this.detector.addText(text, now)
     this.scheduleSave()
   }
 
+  /** Partial text shown while someone is still talking. Not fed to question detection; the final text replaces it. */
+  private onInterim(speaker: Speaker, text: string): void {
+    if (!this.session || !text.trim()) return
+    const now = Date.now()
+    const line = this.lineFor(speaker, now)
+    line.entry.text = `${line.final} ${text}`.replace(/\s+/g, ' ').trim()
+    line.last = now
+    this.ev.transcript({ ...line.entry })
+    // still talking: holds Auto Mode back until the words stop changing
+    if (speaker === 'interviewer' && !line.entry.offAi) this.detector.setInterim(text, now)
+  }
+
   private closeLine(speaker: Speaker): void {
+    const line = this.openLine[speaker]
+    // drop an unconfirmed partial tail; its final text will start the next line
+    if (line && line.final && line.entry.text !== line.final) {
+      line.entry.text = line.final
+      this.ev.transcript({ ...line.entry })
+    }
     delete this.openLine[speaker]
   }
 
   private tick(): void {
     if (!this.session || this.session.mode !== 'interview') return
     if (!this.settings().autoMode) return
-    const q = this.detector.tick(Date.now())
-    if (q) void this.answer(q, 'auto')
+    const turn = this.detector.tick(Date.now())
+    // "um", "[noise]" and the like: nothing to answer
+    if (turn && this.settings().skipNoise && isNoise(turn.question)) return
+    if (turn) void this.answer(turn, 'auto')
   }
 
   /* ---------------- answers ---------------- */
 
-  private recentTranscript(limit = 14): string {
+  /** The last `limit` transcript lines, both speakers, oldest first. */
+  private recentTranscript(limit = RECENT_LINES): string {
     if (!this.session) return ''
     return this.session.transcript
       .slice(-limit)
-      .map((t) => `${LABEL[t.speaker]}: ${t.text}`)
+      .filter((t) => t.text.trim() && !t.offAi)
+      .map((t) => `${LABEL[t.speaker]}: ${this.clean(t.text)}`)
+      .filter((l) => !l.endsWith(': '))
       .join('\n')
+  }
+
+  /**
+   * Everything I said before the recent window, so facts I mentioned early in a long interview
+   * (my projects, numbers, why I want the job) still shape later answers. Newest kept if too long.
+   */
+  private earlierMySaid(limit = RECENT_LINES): string {
+    if (!this.session) return ''
+    const older = this.session.transcript.slice(0, -limit).filter((t) => t.speaker === 'me' && t.text.trim() && !t.offAi)
+    let text = older.map((t) => `- ${t.text.trim()}`).join('\n')
+    if (text.length > MY_SAID_MAX_CHARS) text = '…' + text.slice(-MY_SAID_MAX_CHARS)
+    return text
+  }
+
+  /** transcript text as the AI sees it: fillers out when "Skip noise" is on (the saved transcript keeps them) */
+  private clean(text: string): string {
+    return this.settings().skipNoise ? stripFillers(text) : text
   }
 
   /** Ctrl+Enter / "Answer now". */
@@ -180,27 +250,40 @@ export class SessionController {
       this.error('Start a session first, then press Answer now.')
       return
     }
-    const lastInterviewer = [...this.session.transcript].reverse().find((t) => t.speaker === 'interviewer')?.text ?? ''
-    const q = this.detector.takeForManual(lastInterviewer)
-    if (!q) {
+    const lastInterviewer = [...this.session.transcript].reverse().find((t) => t.speaker === 'interviewer' && !t.offAi)?.text ?? ''
+    const turn = this.detector.takeForManual(lastInterviewer)
+    if (!turn) {
       this.error('No interviewer question in the transcript yet.')
       return
     }
-    await this.answer(q, 'manual')
+    // already being answered: don't start a duplicate (the card is on screen)
+    if (this.inflightQuestions.has(turn.question)) return
+    await this.answer(turn, 'manual')
   }
 
-  private async answer(question: string, kind: AnswerKind): Promise<void> {
+  /** A question I typed. Works outside a session too (answered from my resume; not saved). */
+  async askTyped(text: string): Promise<void> {
+    const q = text.trim()
+    if (!q) return
+    await this.answer({ turn: q, question: q }, 'manual', true)
+  }
+
+  private async answer({ turn, question }: InterviewerTurn, kind: AnswerKind, typed = false): Promise<void> {
     const session = this.session
-    if (!session) return
+    if (!session && !typed) return
     const s = this.settings()
-    const style = kind === 'auto' ? 'full' : s.manualStyle
-    this.answering?.abort()
+    const style = kind === 'auto' ? s.autoStyle : s.manualStyle
     const ctrl = new AbortController()
-    this.answering = ctrl
+    this.answering.add(ctrl)
+    this.inflightQuestions.add(question)
     const item: AnswerItem = { id: randomUUID(), kind, question, text: '', ts: Date.now(), done: false }
-    session.answers.push(item)
+    session?.answers.push(item)
     this.ev.answer({ id: item.id, kind, question, ts: item.ts, done: false })
-    const messages: ChatMessage[] = [...this.history.slice(-12), { role: 'user', text: answerUserPrompt(question, this.recentTranscript()) }]
+    // earlier suggestions (so it doesn't repeat itself) + the real conversation, including what I actually said
+    const messages: ChatMessage[] = [
+      ...this.history.slice(-6),
+      { role: 'user', text: answerUserPrompt(this.clean(turn) || turn, this.recentTranscript(), this.earlierMySaid()) }
+    ]
     try {
       const full = await this.llm.streamText(
         { model: s.models.text, system: answerSystemPrompt(s, style), messages, temperature: 0.7, signal: ctrl.signal },
@@ -215,10 +298,11 @@ export class SessionController {
       this.ev.answer({ id: item.id, kind, question, ts: item.ts, done: true })
     } catch (err) {
       item.done = true
-      item.error = ctrl.signal.aborted ? 'Replaced by a newer question.' : (err as Error).message
+      item.error = ctrl.signal.aborted ? 'Stopped.' : `${(err as Error).message} Press Ctrl+Enter to try again.`
       this.ev.answer({ id: item.id, kind, question, ts: item.ts, done: true, error: item.error })
     } finally {
-      if (this.answering === ctrl) this.answering = null
+      this.answering.delete(ctrl)
+      this.inflightQuestions.delete(question)
       this.scheduleSave()
     }
   }
@@ -246,7 +330,8 @@ export class SessionController {
           model: s.models.vision,
           system: codingSystemPrompt(s),
           messages: [{ role: 'user', text, images: [{ mimeType: 'image/png', base64: png.toString('base64') }] }],
-          temperature: 0.3
+          temperature: 0.3,
+          thinking: s.screenshotMode === 'fast' ? 'low' : 'high'
         },
         (delta) => {
           item.text += delta

@@ -1,4 +1,5 @@
-/* Hallmark · app scope (overlay) · theme: custom "graphite & signal amber" · faces: Segoe UI Variable + Cascadia Mono · signature: the answer you read aloud, set large */
+/* Hallmark · app scope (overlay) · theme: custom "night glass & signal amber" · faces: Segoe UI Variable + Cascadia Mono · signature: the answer you read aloud, set large */
+/* layout: a floating command capsule over a separate "stage" sheet; both float on a transparent window */
 /* critique: compact tool chrome stays quiet; the only loud thing is the answer text and the live state */
 /* waive 9 (body ≥16px): dense overlay chrome uses 13–14px; reading surfaces use the user's font size (default 19px) */
 @import 'tailwindcss';
@@ -8,12 +9,15 @@
   --font-read: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif;
   --font-mono: 'Cascadia Mono', 'Cascadia Code', Consolas, monospace;
 
-  --ink: #0f1012;
-  --panel: rgb(19 20 23 / 0.94);
-  --raised: #1b1d21;
-  --sunken: #0b0c0e;
-  --line: rgb(255 255 255 / 0.08);
-  --line-strong: rgb(255 255 255 / 0.16);
+  --ink: #0b0c0f;
+  --panel: rgb(16 17 21 / 0.93);
+  --bar: rgb(21 22 27 / 0.95);
+  --raised: #1c1e24;
+  --raised-2: #24262d;
+  --sunken: #0a0b0e;
+  --line: rgb(255 255 255 / 0.07);
+  --line-strong: rgb(255 255 255 / 0.14);
+  --edge-hi: rgb(255 255 255 / 0.06);
   --text: #ece8df;
   --muted: #9a968d;
   --faint: #6a675f;
@@ -30,7 +34,7 @@
   --snip-dim: rgb(8 9 11 / 0.42);
   --snip-edge: #e9b04a;
   --code-bg: #0b0c0e;
-  --shadow: 0 18px 50px rgb(0 0 0 / 0.45);
+  --shadow: 0 14px 40px rgb(0 0 0 / 0.5), 0 2px 6px rgb(0 0 0 / 0.35);
 
   --hl-keyword: #e9b04a;
   --hl-string: #9fd39b;
@@ -45,7 +49,10 @@
 [data-theme='light'] {
   --ink: #f4f1ea;
   --panel: rgb(248 246 241 / 0.96);
+  --bar: rgb(252 250 246 / 0.97);
   --raised: #fffdf8;
+  --raised-2: #f3efe6;
+  --edge-hi: rgb(255 255 255 / 0.7);
   --sunken: #ece8df;
   --line: rgb(20 18 14 / 0.1);
   --line-strong: rgb(20 18 14 / 0.2);
@@ -73,6 +80,8 @@
   --color-ink: var(--ink);
   --color-panel: var(--panel);
   --color-raised: var(--raised);
+  --color-raised-2: var(--raised-2);
+  --color-bar: var(--bar);
   --color-sunken: var(--sunken);
   --color-line: var(--line);
   --color-line-strong: var(--line-strong);
@@ -121,62 +130,283 @@ body {
   user-select: text;
 }
 
-/* controls: hover, active, focus-visible (instant), disabled */
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  white-space: nowrap;
-  flex-shrink: 0;
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--raised);
-  color: var(--text);
-  font: 500 13px var(--font-ui);
-  cursor: pointer;
-  transition:
-    background-color 120ms ease,
-    border-color 120ms ease,
-    transform 120ms ease;
-}
-.btn:hover {
-  border-color: var(--line-strong);
-}
-.btn:active {
-  transform: translateY(1px);
-}
-.btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-  transform: none;
-}
-.btn-primary {
-  background: var(--signal);
-  border-color: var(--signal);
-  color: var(--signal-ink);
-}
-.btn-primary:hover {
-  border-color: var(--text);
-}
-.btn-danger {
-  background: var(--danger-soft);
-  border-color: var(--danger);
-  color: var(--text);
-}
-.btn-ghost {
-  background: transparent;
-  border-color: transparent;
-}
-.btn-ghost:hover {
-  background: var(--raised);
-  border-color: var(--line);
-}
-.icon-btn {
-  width: 30px;
-  padding: 0;
+/* components sit in their own layer so Tailwind utilities (h-7, max-[760px]:hidden…) can override them */
+@layer components {
+  /* controls: hover, active, focus-visible (instant), disabled */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--raised);
+    color: var(--text);
+    font: 500 13px var(--font-ui);
+    cursor: pointer;
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease,
+      transform 120ms ease;
+  }
+  .btn:hover {
+    border-color: var(--line-strong);
+  }
+  .btn:active {
+    transform: translateY(1px);
+  }
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    transform: none;
+  }
+  .btn-primary {
+    background: var(--signal);
+    border-color: var(--signal);
+    color: var(--signal-ink);
+  }
+  .btn-primary:hover {
+    border-color: var(--text);
+  }
+  .btn-danger {
+    background: var(--danger-soft);
+    border-color: var(--danger);
+    color: var(--text);
+  }
+  .btn-ghost {
+    background: transparent;
+    border-color: transparent;
+  }
+  .btn-ghost:hover {
+    background: var(--raised);
+    border-color: var(--line);
+  }
+  .icon-btn {
+    width: 30px;
+    padding: 0;
+  }
+
+  /* floating surfaces */
+  .surface {
+    background: var(--panel);
+    border: 1px solid var(--line-strong);
+    border-radius: 18px;
+    box-shadow: var(--shadow), inset 0 1px 0 var(--edge-hi);
+  }
+  .capsule {
+    background: var(--bar);
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    box-shadow: var(--shadow), inset 0 1px 0 var(--edge-hi);
+  }
+  /* live overlay: the window itself is see-through, so every piece floats on its own */
+  .overlay {
+    --shadow: 0 4px 14px rgb(0 0 0 / 0.45), 0 1px 3px rgb(0 0 0 / 0.3);
+  }
+  .bubble {
+    background: var(--bar);
+    border: 1px solid var(--line-strong);
+    border-radius: 16px;
+    box-shadow: var(--shadow), inset 0 1px 0 var(--edge-hi);
+  }
+  .bubble-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
+    border-radius: 999px;
+    background: var(--bar);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow);
+  }
+
+  /* round chips inside the capsule */
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    min-width: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--raised);
+    color: var(--text);
+    font: 500 12.5px var(--font-ui);
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+  .chip:hover {
+    background: var(--raised-2);
+    border-color: var(--line-strong);
+  }
+  .chip:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+  .chip[data-icon] {
+    padding: 0;
+    width: 32px;
+  }
+  .chip[data-active='true'] {
+    border-color: var(--signal);
+    color: var(--signal);
+    background: var(--signal-soft);
+  }
+  .chip-primary {
+    background: var(--signal);
+    border-color: var(--signal);
+    color: var(--signal-ink);
+    font-weight: 600;
+  }
+  .chip-primary:hover {
+    background: var(--signal);
+    border-color: var(--text);
+  }
+  .chip-stop {
+    background: var(--danger-soft);
+    border-color: var(--danger);
+  }
+  .chip-stop:hover {
+    background: var(--danger-soft);
+    border-color: var(--text);
+  }
+  .bar-sep {
+    width: 1px;
+    height: 18px;
+    background: var(--line-strong);
+    flex-shrink: 0;
+  }
+
+  /* two-option switch (Auto / Manual) */
+  .seg {
+    display: inline-flex;
+    height: 32px;
+    padding: 3px;
+    gap: 2px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--sunken);
+    flex-shrink: 0;
+  }
+  .seg button {
+    border: 0;
+    border-radius: 999px;
+    padding: 0 10px;
+    background: transparent;
+    color: var(--muted);
+    font: 500 12px var(--font-ui);
+    cursor: pointer;
+  }
+  .seg button[aria-pressed='true'] {
+    background: var(--raised-2);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--line-strong);
+  }
+
+  /* on/off switch */
+  .switch {
+    position: relative;
+    width: 36px;
+    height: 20px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--sunken);
+    cursor: pointer;
+    flex-shrink: 0;
+    padding: 0;
+    transition: background-color 120ms ease;
+  }
+  .switch::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition: transform 140ms ease, background-color 140ms ease;
+  }
+  .switch[aria-checked='true'] {
+    background: var(--signal-soft);
+    border-color: var(--signal);
+  }
+  .switch[aria-checked='true']::after {
+    transform: translateX(16px);
+    background: var(--signal);
+  }
+
+  /* dropdown sheets (quick settings) */
+  .popover {
+    background: var(--bar);
+    border: 1px solid var(--line-strong);
+    border-radius: 14px;
+    box-shadow: var(--shadow), inset 0 1px 0 var(--edge-hi);
+  }
+
+  /* live stream state on the ear / mic chips */
+  .stream-chip {
+    position: relative;
+  }
+  .stream-chip::after {
+    content: '';
+    position: absolute;
+    right: 3px;
+    bottom: 3px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    border: 1.5px solid var(--bar);
+    background: var(--faint);
+  }
+  .stream-chip[data-state='live']::after {
+    background: var(--ok);
+  }
+  .stream-chip[data-state='connecting']::after,
+  .stream-chip[data-state='reconnecting']::after {
+    background: var(--signal);
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+  .stream-chip[data-state='error']::after {
+    background: var(--danger);
+  }
+  /* this side is not sent to the AI: struck through, still transcribing */
+  .stream-chip[data-muted] {
+    color: var(--danger);
+    border-color: color-mix(in oklab, var(--danger) 45%, transparent);
+  }
+  .chip-slash {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 18px;
+    height: 1.5px;
+    background: currentColor;
+    border-radius: 1px;
+    transform: translate(-50%, -50%) rotate(-45deg);
+    pointer-events: none;
+  }
+
+  kbd,
+  .kbd {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    border: 1px solid var(--line-strong);
+    background: var(--sunken);
+    color: var(--muted);
+  }
 }
 
 :where(button, input, select, textarea, a, summary, [tabindex]):focus-visible {
@@ -324,11 +554,15 @@ select.field {
 
 @media (prefers-reduced-motion: reduce) {
   .live-dot[data-on='true'],
+  .stream-chip::after,
   .caret::after,
   .fade-in {
     animation: none;
   }
-  .btn {
+  .btn,
+  .chip,
+  .switch,
+  .switch::after {
     transition: none;
   }
 }
@@ -336,4 +570,10 @@ select.field {
 /* snip overlay */
 .snip-body {
   cursor: crosshair;
+}
+
+/* the ask box shows focus on its rounded container instead */
+.ask-input:focus-visible,
+.ask-input:focus {
+  outline: none;
 }

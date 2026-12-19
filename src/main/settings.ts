@@ -7,6 +7,10 @@ import { DEFAULT_MODELS, DEFAULT_SHORTCUTS } from '../shared/config'
 export const DEFAULT_SETTINGS: Settings = {
   autoMode: true,
   manualStyle: 'full',
+  autoStyle: 'full',
+  answerLanguage: 'English',
+  screenshotMode: 'quality',
+  skipNoise: true,
   resumeText: '',
   resumeFileName: '',
   jobDescription: '',
@@ -17,6 +21,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'dark',
   fontSize: 19,
   opacity: 0.96,
+  alwaysOnTop: true,
   onboarded: false,
   models: { ...DEFAULT_MODELS }
 }
@@ -40,6 +45,9 @@ export function loadSettings(): Settings {
     shortcuts: { ...DEFAULT_SHORTCUTS, ...(stored.shortcuts ?? {}) },
     models: { ...DEFAULT_MODELS, ...(stored.models ?? {}) }
   }
+  // 1.0.0 saved gemini-4-live as the live model, which never connected (SDK defaulted to the v1 API).
+  // Move those installs to the faster dedicated transcription model; a deliberate choice made later is kept.
+  if (cache.models.live === 'gemini-4-live' && !stored.liveModelChosen) cache.models = { ...cache.models, live: DEFAULT_MODELS.live }
   return cache
 }
 

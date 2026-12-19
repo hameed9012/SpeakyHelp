@@ -10,7 +10,7 @@ export function Onboarding() {
   const last = step === STEPS.length - 1
 
   return (
-    <div className="absolute inset-0 z-30 flex flex-col rounded-2xl bg-ink">
+    <div className="surface absolute inset-1.5 z-40 flex flex-col bg-ink">
       <div className="drag border-b border-line px-5 pt-5 pb-4">
         <p className="m-0 text-[12px] text-muted">
           Step {step + 1} of {STEPS.length}
