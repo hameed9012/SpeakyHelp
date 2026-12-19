@@ -1,22 +1,14 @@
-import { useEffect, useRef } from 'react'
-import { applyAnswerEvent, getState, reloadSettings, setState, showError, upsertTranscript, useStore, type Tab } from './store'
-import { TopBar } from './components/TopBar'
+import { useEffect, useLayoutEffect, useRef } from 'react'
+import { applyAnswerEvent, getState, reloadSettings, setState, showError, upsertTranscript, useStore } from './store'
+import { CommandBar } from './components/CommandBar'
 import { Pill } from './components/Pill'
 import { ConsentModal } from './components/ConsentModal'
-import { IconBack, IconClose, IconGrip, IconHistory, IconPractice } from './components/Icons'
-import { TranscriptView } from './views/TranscriptView'
-import { AnswersView } from './views/AnswersView'
-import { ScreenView } from './views/ScreenView'
+import { IconBack, IconClose, IconGrip } from './components/Icons'
+import { LiveView } from './views/LiveView'
 import { SettingsView } from './views/SettingsView'
 import { HistoryView } from './views/HistoryView'
 import { PracticeView } from './views/PracticeView'
 import { Onboarding } from './views/Onboarding'
-
-const TABS: { id: Tab; label: string }[] = [
-  { id: 'transcript', label: 'Transcript' },
-  { id: 'answers', label: 'Answers' },
-  { id: 'screen', label: 'Screen' }
-]
 
 function useIpc(): void {
   useEffect(() => {
@@ -24,17 +16,13 @@ function useIpc(): void {
     const api = window.speaky
     const offs = [
       api.on.transcript(upsertTranscript),
-      api.on.answer((e) => {
-        applyAnswerEvent(e)
-        const s = getState()
-        // first event of a new answer: bring its tab forward (unless the user is in a side panel)
-        if (!e.delta && !e.done && !s.panel) setState({ tab: e.kind === 'screen' || e.kind === 'snip' ? 'screen' : 'answers' })
-      }),
+      api.on.answer(applyAnswerEvent),
       api.on.status((status) => setState({ status })),
       api.on.error(showError),
       api.on.collapsed((collapsed) => setState({ collapsed })),
-      api.on.snipReady((snip) => setState({ snip, tab: 'screen', panel: null })),
-      api.on.focusTab((tab) => setState({ tab, panel: getState().panel === 'practice' ? 'practice' : null }))
+      api.on.large((large) => setState({ large })),
+      api.on.snipReady((snip) => setState({ snip, panel: null })),
+      api.on.focusTab(() => setState({ panel: getState().panel === 'practice' ? 'practice' : null }))
     ]
     return () => offs.forEach((off) => off())
   }, [])
@@ -64,81 +52,154 @@ function ResizeGrip() {
 
 const PANEL_TITLES = { settings: 'Settings', history: 'History', practice: 'Practice' } as const
 
+/**
+ * Mouse pass-through. With click-through on, only the bar takes the mouse. In the live overlay the
+ * see-through gaps between bubbles also let clicks through to the app underneath, so the window
+ * never blocks more than what it shows. Anything marked data-solid takes the mouse.
+ */
+function useMousePassThrough(live: boolean, clickThrough: boolean): void {
+  useEffect(() => {
+    let ignoring = false
+    const set = (v: boolean) => {
+      if (v === ignoring) return
+      ignoring = v
+      window.speaky.win.ignoreMouse(v)
+    }
+    if (!live && !clickThrough) {
+      set(false)
+      return
+    }
+    const onMove = (e: MouseEvent) => {
+      const el = e.target as Element | null
+      if (getState().menuOpen) return set(false)
+      if (clickThrough) return set(!el?.closest('[data-bar]'))
+      set(!el?.closest('[data-solid]'))
+    }
+    window.addEventListener('mousemove', onMove)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      set(false)
+    }
+  }, [live, clickThrough])
+}
+
+function ErrorStrip({ error }: { error: string }) {
+  return (
+    <div data-solid className="surface fade-in flex shrink-0 items-start gap-2 border-danger px-4 py-2.5 text-[13px]" role="alert">
+      <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-danger" aria-hidden />
+      <span className="flex-1 leading-snug">{error}</span>
+      <button className="btn btn-ghost icon-btn h-6 w-6" onClick={() => setState({ error: null })} title="Dismiss">
+        <IconClose width={12} height={12} />
+      </button>
+    </div>
+  )
+}
+
+/** During an interview: the bar, then the feed as floating bubbles on a see-through window that grows with it. */
+function LiveOverlay() {
+  const error = useStore((s) => s.error)
+  const menuOpen = useStore((s) => s.menuOpen)
+  const root = useRef<HTMLDivElement>(null)
+  // never taller than most of the screen; past that the feed scrolls
+  const cap = Math.round(window.screen.availHeight * 0.82)
+
+  useLayoutEffect(() => {
+    const el = root.current
+    if (!el) return
+    const fit = () => window.speaky.win.fitHeight(el.offsetHeight)
+    fit()
+    const ro = new ResizeObserver(fit)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  return (
+    <div ref={root} className="overlay flex flex-col gap-2 p-1.5" style={{ maxHeight: cap, minHeight: menuOpen ? Math.min(cap, 420) : undefined }}>
+      <CommandBar />
+      {error && <ErrorStrip error={error} />}
+      <LiveView overlay />
+    </div>
+  )
+}
+
 export default function App() {
   useIpc()
   const settings = useStore((s) => s.settings)
-  const tab = useStore((s) => s.tab)
   const panel = useStore((s) => s.panel)
   const collapsed = useStore((s) => s.collapsed)
   const error = useStore((s) => s.error)
   const consentOpen = useStore((s) => s.consentOpen)
-  const recordingInterview = useStore((s) => s.status.recording && s.status.mode === 'interview')
-  const answering = useStore((s) => s.answers.some((a) => !a.done && (a.kind === 'auto' || a.kind === 'manual')))
+  const status = useStore((s) => s.status)
+  const clickThrough = useStore((s) => s.clickThrough)
+  const endedId = useStore((s) => s.endedSessionId)
+
+  // the see-through overlay while interviewing; the full sheet for setup, settings, history, practice
+  const live = !!settings && status.recording && status.mode !== 'practice' && !panel && !consentOpen && settings.onboarded
 
   useEffect(() => {
     document.documentElement.dataset.theme = settings?.theme ?? 'dark'
   }, [settings?.theme])
+  useEffect(() => {
+    if (settings) window.speaky.win.setLayout(live ? 'live' : 'setup')
+  }, [live, !!settings])
+  useMousePassThrough(live && !collapsed, clickThrough && !collapsed)
 
   if (!settings) return null
   if (collapsed) return <Pill />
+  if (live) return <LiveOverlay />
+
+  // before an interview the setup is what's open; during one, settings etc. open as panels
+  const showPanel = panel ?? (status.recording ? null : 'setup')
 
   return (
-    <div className="relative flex h-full flex-col overflow-hidden rounded-2xl border border-line-strong bg-panel shadow-[var(--shadow)]">
-      <TopBar />
+    <div className="relative flex h-full flex-col gap-2 p-1.5">
+      <CommandBar />
 
-      {panel ? (
-        <div className="drag flex h-10 shrink-0 items-center gap-1 border-b border-line px-2">
-          <button className="btn btn-ghost icon-btn" onClick={() => setState({ panel: null, historyOpenId: null })} title="Back">
-            <IconBack />
-          </button>
-          <span className="text-[14px] font-semibold">{PANEL_TITLES[panel]}</span>
-        </div>
-      ) : (
-        <nav className="flex h-10 shrink-0 items-stretch gap-4 border-b border-line px-4" role="tablist">
-          {TABS.map((t) => (
-            <button
-              key={t.id}
-              role="tab"
-              aria-selected={tab === t.id}
-              className={`relative border-0 bg-transparent px-0 text-[13px] font-medium ${tab === t.id ? 'text-text' : 'text-muted hover:text-text'}`}
-              onClick={() => setState({ tab: t.id })}
-            >
-              {t.label}
-              {t.id === 'answers' && answering && tab !== 'answers' && <span className="ml-1 text-signal">•</span>}
-              {tab === t.id && <span className="absolute right-0 bottom-0 left-0 h-0.5 rounded bg-signal" />}
+      {error && <ErrorStrip error={error} />}
+
+      <section data-solid className="surface relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {panel && (
+          <div className="drag flex h-11 shrink-0 items-center gap-1.5 border-b border-line px-2.5">
+            <button className="btn btn-ghost icon-btn" onClick={() => setState({ panel: null, historyOpenId: null })} title={status.recording ? 'Back to the interview' : 'Back to setup'}>
+              <IconBack />
             </button>
-          ))}
-          <div className="flex-1" />
-          <button className="btn btn-ghost h-7 self-center px-2 text-[12px] text-muted" title="Practice mode" disabled={recordingInterview} onClick={() => setState({ panel: 'practice' })}>
-            <IconPractice width={14} height={14} /> Practice
-          </button>
-          <button className="btn btn-ghost h-7 self-center px-2 text-[12px] text-muted" title="Session history" onClick={() => setState({ panel: 'history', historyOpenId: null })}>
-            <IconHistory width={14} height={14} /> History
-          </button>
-        </nav>
-      )}
-
-      {error && (
-        <div className="fade-in flex items-start gap-2 border-b border-danger bg-danger-soft px-3 py-2 text-[13px]" role="alert">
-          <span className="flex-1 leading-snug">{error}</span>
-          <button className="btn btn-ghost icon-btn h-6 w-6" onClick={() => setState({ error: null })} title="Dismiss">
-            <IconClose width={12} height={12} />
-          </button>
-        </div>
-      )}
-
-      <main className="min-h-0 flex-1">
-        {panel === 'settings' && <SettingsView />}
-        {panel === 'history' && <HistoryView />}
-        {panel === 'practice' && <PracticeView />}
-        {!panel && tab === 'transcript' && <TranscriptView />}
-        {!panel && tab === 'answers' && <AnswersView />}
-        {!panel && tab === 'screen' && <ScreenView />}
-      </main>
+            <span className="text-[14px] font-semibold">{PANEL_TITLES[panel]}</span>
+          </div>
+        )}
+        <main className="min-h-0 flex-1">
+          {showPanel === 'setup' && (
+            <SettingsView intro={<SetupIntro endedId={endedId} />} />
+          )}
+          {showPanel === 'settings' && <SettingsView />}
+          {showPanel === 'history' && <HistoryView />}
+          {showPanel === 'practice' && <PracticeView />}
+          {showPanel === null && <LiveView />}
+        </main>
+        <ResizeGrip />
+      </section>
 
       {!settings.onboarded && <Onboarding />}
       {consentOpen && <ConsentModal />}
-      <ResizeGrip />
+    </div>
+  )
+}
+
+/** Top of the setup sheet: what happens when I press Start, and the last session if one just ended. */
+function SetupIntro({ endedId }: { endedId: string | null }) {
+  return (
+    <div className="mx-4 mt-4 mb-1">
+      {endedId && (
+        <div className="mb-3 flex items-center justify-between gap-3 rounded-2xl border border-signal/40 bg-signal-soft px-4 py-3 text-[13px]">
+          <p className="m-0">Interview saved. The transcript and every answer are in History.</p>
+          <button className="btn btn-primary shrink-0" onClick={() => setState({ panel: 'history', historyOpenId: endedId })}>
+            Open and summarize
+          </button>
+        </div>
+      )}
+      <h1 className="m-0 text-[20px] font-semibold tracking-tight">Get ready</h1>
+      <p className="m-0 mt-1 text-[13px] text-muted">
+        Fill in the steps, then press <span className="font-semibold text-signal">Start interview</span>. The window turns into a slim bar at the top of your screen, and the conversation and your answers appear under it as they happen.
+      </p>
     </div>
   )
 }

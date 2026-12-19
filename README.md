@@ -8,8 +8,9 @@ Built with Electron, React, TypeScript, Tailwind CSS and Google Gemini (`@google
 
 | Feature | How |
 | --- | --- |
+| Command bar + one live feed | Every control sits in one floating bar across the top of the screen (quick settings: opacity, keep on top, click-through, text size). Below it, the conversation, your answers and screenshot solutions appear in a single feed, in order, with a box to type a question at any time. A new answer is held in view while you read it out, so your own speech doesn't push it away. |
 | Live transcript | System audio (the other person) and your mic are captured as two streams, each sent to its own Gemini Live API session with input transcription. Labelled **Interviewer** and **Me**, with timestamps. |
-| Auto Mode (on by default) | When the interviewer finishes a question (question words or `?`, then about 1.5 s of silence on their audio), a full first-person answer streams in. Small talk and repeats are skipped. |
+| Auto Mode (on by default) | When the interviewer finishes a question (question words or `?`, then about 1 s with no new words from them), a short spoken-style answer (usually 20 to 40 seconds to say) streams in, in your voice. It uses your resume and what you have already said out loud in the interview, and stays consistent with it. Small talk and repeats are skipped. |
 | Answer now | `Ctrl+Enter` or the button answers the latest question at any time. Manual answers can be "Full answer" or "Talking points" (Settings). |
 | Screenshot solve | `Ctrl+Shift+U` captures the display the app is on and sends it to Gemini vision: problem, approach, complexity, code in your language, and a short spoken explanation. |
 | Snip | `Ctrl+Shift+S` dims every monitor. Drag a rectangle (size shown in pixels), release, optionally type a question, press Enter. Esc cancels. |
@@ -21,7 +22,7 @@ The SpeakyHelp window is a normal window. It appears in screen shares, screensho
 
 ## Setup
 
-Requirements: Windows 10 or 11, Node.js 20+ (`winget install OpenJS.NodeJS.LTS`), a Gemini API key from https://aistudio.google.com/apikey.
+Requirements: Windows 10 or 11, Node.js 22.12+ (`winget install OpenJS.NodeJS.LTS`; Electron 45, Vite 8 and Vitest 5 do not run on Node 20), a Gemini API key from https://aistudio.google.com/apikey.
 
 ```powershell
 npm install
@@ -77,11 +78,11 @@ Produces `dist\SpeakyHelp Setup 1.0.0.exe`. The installer is unsigned, so Window
 
 Model names live in [`src/shared/config.ts`](src/shared/config.ts) and can be changed at runtime in **Settings → Advanced**:
 
-- Live transcription: `gemini-4-live`
-- Answers: `gemini-3.8-flash`
-- Screenshots: `gemini-3.8-flash`
+- Live transcription: `gemini-transcribe-live-1` (dedicated transcription model on the `v1beta` Live API, about 1 s to first text). `gemini-4-live` also works but is much slower.
+- Answers: `gemini-3.5-flash-lite` (about 0.6 s to first words)
+- Screenshots: `gemini-3.5-flash-lite`
 
-Use `gemini-3.5-flash-lite` for faster, cheaper answers.
+If the chosen model is slow or overloaded, the app starts a backup model (`gemini-3.5-flash-lite`, then `gemini-3.1-flash-lite`) after 0.8 s and uses whichever answers first, so an overloaded model doesn't stop an answer mid-interview.
 
 ## Project layout
 
@@ -124,7 +125,7 @@ To swap Gemini for another provider (Deepgram, OpenAI, Claude), implement `LLMPr
 
 - **Use headphones.** Without them your mic also hears the interviewer, so their words can appear twice (once as Me).
 - System audio is everything your PC plays: notification sounds and other apps' audio are transcribed too.
-- The Live API is used only for transcription. The Live models answer with audio only, so each turn also makes a small spoken reply that the app discards. That reply costs a few tokens.
+- The Live API is used only for transcription, and only exists on the `v1beta` API version (the app sets this). With `gemini-transcribe-live-1` the app shows partial text while someone is talking. If you switch to a general Live model such as `gemini-4-live`, it also makes a small spoken reply each turn that the app discards, which costs a few tokens.
 - Gemini Live connections last about 10 minutes. The app reconnects automatically using session resumption. Audio from the few hundred milliseconds of a reconnect is buffered and resent, and transcript text already shown is never lost.
 - Question detection is heuristic. If Auto Mode misses a question, press `Ctrl+Enter`.
 - Scanned (image-only) PDF resumes have no text. Paste the text instead.

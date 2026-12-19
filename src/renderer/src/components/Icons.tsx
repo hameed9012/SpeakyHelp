@@ -24,8 +24,9 @@ export const IconClose = (p: P) => (
 export const IconHistory = (p: P) => (
   <svg {...base(p)}><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5M12 7v5l3 2" /></svg>
 )
+/** practice: a target */
 export const IconPractice = (p: P) => (
-  <svg {...base(p)}><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></svg>
+  <svg {...base(p)}><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="4.5" /><circle cx="12" cy="12" r="0.8" fill="currentColor" /></svg>
 )
 export const IconBack = (p: P) => (
   <svg {...base(p)}><path d="M15 18l-6-6 6-6" /></svg>
@@ -47,4 +48,29 @@ export const IconBolt = (p: P) => (
 )
 export const IconGrip = (p: P) => (
   <svg {...base(p)} strokeWidth={1.5}><path d="M20 12l-8 8M20 17l-3 3" /></svg>
+)
+export const IconEar = (p: P) => (
+  <svg {...base(p)}><path d="M6 9a6 6 0 1 1 12 0c0 3.5-3 4.5-3 7.5a3.5 3.5 0 0 1-6.6 1.6" /><path d="M9.5 9.5a2.5 2.5 0 0 1 5 0c0 1.5-1.5 2-1.5 3.5" /></svg>
+)
+export const IconMic = (p: P) => (
+  <svg {...base(p)}><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></svg>
+)
+export const IconSliders = (p: P) => (
+  <svg {...base(p)}><path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" /></svg>
+)
+export const IconSend = (p: P) => (
+  <svg {...base(p)}><path d="M5 12h13M13 6l6 6-6 6" /></svg>
+)
+export const IconChevronUp = (p: P) => (
+  <svg {...base(p)}><path d="M6 15l6-6 6 6" /></svg>
+)
+export const IconChevron = (p: P) => (
+  <svg {...base(p)}><path d="M6 9l6 6 6-6" /></svg>
+)
+/** SpeakyHelp mark: a speech bubble with a voice wave inside. */
+export const IconMark = (p: P) => (
+  <svg {...base(p)} strokeWidth={2}>
+    <path d="M4 12a8 8 0 0 1 8-8 8 8 0 1 1-3.6 15.15L4 20l.85-4.4A7.96 7.96 0 0 1 4 12z" />
+    <path d="M9 10.5v3M12 8.5v7M15 10.5v3" />
+  </svg>
 )

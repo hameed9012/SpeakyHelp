@@ -45,21 +45,43 @@ describe('isDuplicate', () => {
 })
 
 describe('QuestionDetector', () => {
-  it('fires only after 1.5 s of silence', () => {
-    const d = new QuestionDetector(1500)
-    d.addText('Why do you want', 0)
-    d.addText(' to work at a startup?', 500)
-    expect(d.tick(1000)).toBeNull()
-    d.voice(1600) // still talking (audio energy) even without new text
-    expect(d.tick(2500)).toBeNull()
-    expect(d.tick(3200)).toBe('Why do you want to work at a startup?')
+  it('fires once the words stop changing, measured from the last partial text', () => {
+    const d = new QuestionDetector(1000)
+    d.setInterim('Why do you want', 0)
+    d.setInterim('Why do you want to work at', 600)
+    expect(d.tick(1200)).toBeNull() // still talking 600 ms ago
+    d.addText('Why do you want to work at a startup?', 1300)
+    expect(d.tick(2000)).toBeNull()
+    expect(d.tick(2400)?.question).toBe('Why do you want to work at a startup?')
     expect(d.tick(5000)).toBeNull()
+  })
+
+  it('call background noise cannot hold an answer back (no words = silence)', () => {
+    const d = new QuestionDetector(1000)
+    d.addText('Tell me about yourself.', 0)
+    // there is no volume input any more; only words count as activity
+    expect(d.tick(1100)?.question).toBe('Tell me about yourself.')
+  })
+
+  it('uses the partial text if the final text never arrives', () => {
+    const d = new QuestionDetector(1000)
+    d.setInterim('How would you design a URL shortener?', 0)
+    expect(d.tick(1100)?.question).toBe('How would you design a URL shortener?')
+  })
+
+  it('keeps the whole turn, including asides before the question', () => {
+    const d = new QuestionDetector(1000)
+    d.addText("That's from your CV, under selected projects.", 0)
+    d.addText('What was your role in building it?', 500)
+    const t = d.tick(1600)!
+    expect(t.turn).toContain('from your CV')
+    expect(t.question).toContain('What was your role')
   })
 
   it('does not answer the same question twice', () => {
     const d = new QuestionDetector(1000)
     d.addText('Tell me about yourself.', 0)
-    expect(d.tick(1100)).toBe('Tell me about yourself.')
+    expect(d.tick(1100)?.question).toBe('Tell me about yourself.')
     d.addText('So tell me about yourself', 2000)
     expect(d.tick(3100)).toBeNull()
   })
@@ -70,10 +92,16 @@ describe('QuestionDetector', () => {
     expect(d.tick(2000)).toBeNull()
   })
 
-  it('manual trigger uses pending text, then falls back to the last interviewer line', () => {
+  it('manual trigger: pending text, else the last question again (not lost after an interruption)', () => {
     const d = new QuestionDetector(1000)
-    d.addText('What is a closure', 0)
-    expect(d.takeForManual('old')).toBe('What is a closure')
-    expect(d.takeForManual('How does garbage collection work?')).toBe('How does garbage collection work?')
+    d.addText('What is a closure?', 0)
+    expect(d.tick(1100)?.question).toBe('What is a closure?')
+    d.addText('Go on.', 3000) // interviewer nudge: not a question, dropped by tick
+    expect(d.tick(4100)).toBeNull()
+    expect(d.takeForManual('Go on.')?.question).toBe('What is a closure?')
+    d.addText('How does garbage collection work', 5000)
+    expect(d.takeForManual('x')?.question).toBe('How does garbage collection work')
+    d.addText('Sorry, carry on.', 6000)
+    expect(d.takeForManual('x')?.question).toBe('How does garbage collection work')
   })
 })

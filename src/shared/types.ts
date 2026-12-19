@@ -8,6 +8,8 @@ export interface TranscriptEntry {
   text: string
   /** epoch ms when this utterance started */
   ts: number
+  /** said while that side was switched off for the AI: kept in the saved transcript and summary, never sent with answers */
+  offAi?: boolean
 }
 
 export type AnswerKind = 'auto' | 'manual' | 'screen' | 'snip'
@@ -36,6 +38,14 @@ export interface ModelSettings {
 export interface Settings {
   autoMode: boolean
   manualStyle: 'full' | 'points'
+  /** shape of Auto Mode answers: spoken paragraphs or bullet points */
+  autoStyle: 'full' | 'points'
+  /** language the AI answers in (code stays code) */
+  answerLanguage: string
+  /** screenshot and snip answers: think harder, or answer faster */
+  screenshotMode: 'quality' | 'fast'
+  /** ignore filler words and transcription noise: no answers to "um", fillers left out of prompts */
+  skipNoise: boolean
   resumeText: string
   resumeFileName: string
   jobDescription: string
@@ -46,8 +56,12 @@ export interface Settings {
   theme: 'dark' | 'light'
   fontSize: number
   opacity: number
+  /** keep the window above other apps */
+  alwaysOnTop: boolean
   onboarded: boolean
   models: ModelSettings
+  /** set once the user picks a live model by hand, so migrations leave it alone */
+  liveModelChosen?: boolean
 }
 
 export interface SessionMeta {
@@ -79,6 +93,8 @@ export interface RecordingStatus {
   startedAt: number | null
   mode: 'interview' | 'practice' | null
   streams: Record<Speaker, StreamState>
+  /** per side: does the AI get this side's words? (always transcribed and saved either way) */
+  aiHears: Record<Speaker, boolean>
 }
 
 export interface AnswerEvent {
@@ -126,6 +142,8 @@ export interface SpeakyApi {
     set(patch: Partial<Settings>): Promise<Settings & { hasApiKey: boolean; shortcutStatus: ShortcutResult[] }>
     setApiKey(key: string): Promise<{ ok: boolean; error?: string }>
     testApiKey(key?: string): Promise<{ ok: boolean; error?: string }>
+    /** models this key can use, for the dropdowns */
+    listModels(): Promise<{ ok: boolean; models?: { id: string; displayName: string; actions: string[] }[]; error?: string }>
     clearApiKey(): Promise<void>
     importResume(): Promise<{ ok: boolean; text?: string; fileName?: string; error?: string }>
   }
@@ -134,6 +152,10 @@ export interface SpeakyApi {
     stop(): Promise<{ id: string | null }>
     sendAudio(speaker: Speaker, pcm: ArrayBuffer, rms: number): void
     answerNow(): Promise<void>
+    /** answer a question I typed (works with or without a session) */
+    ask(text: string): Promise<void>
+    /** keep transcribing a side but stop (or resume) sending it to the AI */
+    setAiHears(speaker: Speaker, on: boolean): void
     reportError(message: string): void
   }
   screen: {
@@ -155,9 +177,18 @@ export interface SpeakyApi {
   }
   win: {
     toggleCollapse(): Promise<boolean>
+    /** resize button: large window on/off; resolves to whether it is now large */
+    toggleLarge(): Promise<boolean>
     setOpacity(value: number): void
+    /** clicks pass through to the app underneath, except over the command bar */
+    setClickThrough(on: boolean): void
+    /** while click-through is on: capture the mouse over the bar, let it pass elsewhere */
+    ignoreMouse(ignore: boolean): void
     resizeTo(width: number, height: number): void
     getSize(): Promise<{ width: number; height: number }>
+    /** 'live' makes the window see-through and sized to its content (fitHeight) */
+    setLayout(layout: 'setup' | 'live'): void
+    fitHeight(height: number): void
     close(): void
     openDevTools(): void
   }
@@ -168,6 +199,7 @@ export interface SpeakyApi {
     status(cb: (s: RecordingStatus) => void): () => void
     error(cb: (message: string) => void): () => void
     collapsed(cb: (collapsed: boolean) => void): () => void
+    large(cb: (large: boolean) => void): () => void
     snipReady(cb: (dataUrl: string) => void): () => void
     focusTab(cb: (tab: 'transcript' | 'answers' | 'screen') => void): () => void
     requestStart(cb: () => void): () => void

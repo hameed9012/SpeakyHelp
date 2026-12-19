@@ -2,7 +2,6 @@ import { useSyncExternalStore } from 'react'
 import type { AnswerEvent, AnswerKind, RecordingStatus, Settings, ShortcutResult, TranscriptEntry } from '../../shared/types'
 
 export type FullSettings = Settings & { hasApiKey: boolean; shortcutStatus: ShortcutResult[] }
-export type Tab = 'transcript' | 'answers' | 'screen'
 export type Panel = null | 'settings' | 'history' | 'practice'
 
 export interface UiAnswer {
@@ -22,28 +21,35 @@ export interface State {
   transcript: TranscriptEntry[]
   answers: UiAnswer[]
   error: string | null
-  tab: Tab
   panel: Panel
   collapsed: boolean
   snip: string | null
   consentOpen: boolean
   endedSessionId: string | null
   historyOpenId: string | null
+  /** window lets clicks through to the app underneath (not saved: never start a launch stuck in it) */
+  clickThrough: boolean
+  /** which drop-down from the bar is open (the live overlay makes room for it) */
+  menuOpen: boolean
+  /** the resize button made the window large */
+  large: boolean
 }
 
 let state: State = {
   settings: null,
-  status: { recording: false, sessionId: null, startedAt: null, mode: null, streams: { interviewer: 'off', me: 'off' } },
+  status: { recording: false, sessionId: null, startedAt: null, mode: null, streams: { interviewer: 'off', me: 'off' }, aiHears: { interviewer: true, me: true } },
   transcript: [],
   answers: [],
   error: null,
-  tab: 'answers',
   panel: null,
   collapsed: false,
   snip: null,
   consentOpen: false,
   endedSessionId: null,
-  historyOpenId: null
+  historyOpenId: null,
+  clickThrough: false,
+  menuOpen: false,
+  large: false
 }
 
 const listeners = new Set<() => void>()
@@ -54,7 +60,9 @@ export function getState(): State {
 
 export function setState(patch: Partial<State> | ((s: State) => Partial<State>)): void {
   const p = typeof patch === 'function' ? patch(state) : patch
-  state = { ...state, ...p }
+  // Moving to another panel dismisses an old error banner so it doesn't follow the user around.
+  const leavingPanel = p.panel !== undefined && p.panel !== state.panel && p.error === undefined
+  state = { ...state, ...p, ...(leavingPanel ? { error: null } : {}) }
   listeners.forEach((l) => l())
 }
 

@@ -1,23 +1,50 @@
-import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@google/genai'
+import { GoogleGenAI, Modality, ThinkingLevel, type LiveServerMessage, type Session } from '@google/genai'
 import type {
   LLMProvider,
+  ModelInfo,
   StreamTextRequest,
   TranscriptionCallbacks,
   TranscriptionProvider,
   TranscriptionStream
 } from './types'
-import { LIVE_AUDIO_MIME } from '../../shared/config'
+import { FALLBACK_TEXT_MODELS, LIVE_AUDIO_MIME } from '../../shared/config'
+
+export const BUSY_MESSAGE = 'Gemini is overloaded right now. Try again in a moment, or pick a lighter model in Settings → Advanced.'
+export const KEY_REJECTED = 'Gemini rejected the API key.'
+export const MODEL_NOT_FOUND = 'The configured Gemini model was not found.'
+
+/** No text from a model after this long: also start the next model and use whichever answers first. */
+const HEDGE_MS = 800
+/** A model that has sent no text after this long is given up on. */
+const FIRST_CHUNK_TIMEOUT_MS = 12_000
+/** Key check: per model tried. */
+const TEST_TIMEOUT_MS = 12_000
+/** Hard cap for any single request, including a long streamed answer. */
+const BACKSTOP_TIMEOUT_MS = 120_000
+
+/** True for an aborted fetch (our own timeout or a cancel). */
+function isAbort(err: unknown): boolean {
+  const e = err as { name?: string; message?: string } | null
+  return e?.name === 'AbortError' || e?.name === 'TimeoutError' || /aborted/i.test(e?.message ?? '')
+}
 
 /** Turn SDK / network errors into something a person can act on. Never includes the key. */
 export function friendlyError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err)
-  const msg = raw.toLowerCase()
+  const cause = err instanceof Error && err.cause ? ` (cause: ${String((err.cause as Error).message ?? err.cause)})` : ''
+  // Log the real error (key redacted) so mislabelled failures can be diagnosed from the terminal.
+  console.warn('[gemini] error:', (raw + cause).replace(/key=[^&\s]+/gi, 'key=***').replace(/AIza[\w-]{20,}/g, 'AIza***').slice(0, 1000))
+  const msg = (raw + cause).toLowerCase()
+  if (/certificate|self[- ]signed|unable to get local issuer/.test(msg))
+    return 'Could not verify Gemini\'s secure connection. Antivirus HTTPS scanning (e.g. Avast Web Shield) or a proxy may be intercepting it. Add an exception for generativelanguage.googleapis.com.'
   if (msg.includes('api key not valid') || msg.includes('api_key_invalid') || msg.includes('invalid api key') || msg.includes('permission_denied') || /\b(401|403)\b/.test(msg))
-    return 'Gemini rejected the API key. Check it in Settings.'
+    return `${KEY_REJECTED} Check it in Settings.`
+  if (/\b(500|503|504)\b/.test(msg) || msg.includes('deadline_exceeded') || msg.includes('unavailable') || msg.includes('high demand') || msg.includes('overloaded') || msg.includes('internal error'))
+    return BUSY_MESSAGE
   if (msg.includes('429') || msg.includes('resource_exhausted') || msg.includes('quota') || msg.includes('rate limit'))
     return 'Gemini rate limit hit. Wait a few seconds and try again.'
   if (msg.includes('not found') && msg.includes('model'))
-    return 'The configured Gemini model was not found. Check model names in Settings → Advanced.'
+    return `${MODEL_NOT_FOUND} Check model names in Settings → Advanced.`
   if (msg.includes('fetch failed') || msg.includes('enotfound') || msg.includes('econnreset') || msg.includes('network') || msg.includes('etimedout') || msg.includes('eai_again'))
     return 'Network problem reaching Gemini. Check your internet connection.'
   if (msg.includes('safety') || msg.includes('blocked')) return 'Gemini blocked this response.'
@@ -27,10 +54,11 @@ export function friendlyError(err: unknown): string {
 export class GeminiLLM implements LLMProvider {
   constructor(private getKey: () => string | null) {}
 
-  private client(): GoogleGenAI {
+  /** `timeout` bounds each HTTP request (the SDK has none by default, so an overloaded model could hang forever). */
+  private client(timeout = BACKSTOP_TIMEOUT_MS): GoogleGenAI {
     const apiKey = this.getKey()
     if (!apiKey) throw new Error('No Gemini API key set. Add one in Settings.')
-    return new GoogleGenAI({ apiKey })
+    return new GoogleGenAI({ apiKey, httpOptions: { timeout } })
   }
 
   async streamText(req: StreamTextRequest, onDelta: (d: string) => void): Promise<string> {
@@ -42,45 +70,158 @@ export class GeminiLLM implements LLMProvider {
         { text: m.text }
       ]
     }))
-    let full = ''
-    let attempt = 0
-    for (;;) {
+    const models = [...new Set([req.model, ...FALLBACK_TEXT_MODELS])]
+    // one full race, then (only if every model was busy) up to three more after short pauses
+    for (let round = 0; ; round++) {
       try {
-        const stream = await ai.models.generateContentStream({
-          model: req.model,
-          contents,
-          config: {
-            systemInstruction: req.system,
-            temperature: req.temperature ?? 0.6,
-            abortSignal: req.signal
-          }
-        })
-        for await (const chunk of stream) {
-          const t = chunk.text
-          if (t) {
-            full += t
-            onDelta(t)
-          }
-        }
-        return full
+        return await this.race(ai, models, contents, req, onDelta)
       } catch (err) {
-        const friendly = friendlyError(err)
-        // retry rate limits / transient network once or twice, but only if nothing was streamed yet
-        const retryable = (friendly.includes('rate limit') || friendly.includes('Network')) && full === '' && attempt < 2 && !req.signal?.aborted
-        if (!retryable) throw new Error(friendly)
-        attempt++
-        await new Promise((r) => setTimeout(r, 1500 * attempt))
+        const msg = (err as Error).message
+        const transient = msg === BUSY_MESSAGE || msg.includes('rate limit') || msg.includes('Network')
+        if (!transient || round >= 3 || req.signal?.aborted) throw err
+        await new Promise((r) => setTimeout(r, 1000 + 500 * round))
       }
     }
   }
 
-  async test(model: string): Promise<void> {
-    const ai = this.client()
+  /**
+   * Hedged request: start the first model; if it hasn't produced any text after HEDGE_MS (or fails),
+   * start the next one as well. The first model to stream text wins and the others are cancelled.
+   * An overloaded model therefore costs at most a second or two instead of an error mid-interview.
+   */
+  private race(
+    ai: GoogleGenAI,
+    models: string[],
+    contents: { role: 'user' | 'model'; parts: object[] }[],
+    req: StreamTextRequest,
+    onDelta: (d: string) => void
+  ): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      let winner: number | null = null
+      let next = 0
+      let running = 0
+      let settled = false
+      let lastErr: Error | null = null
+      let hedgeTimer: ReturnType<typeof setTimeout> | undefined
+      const ctrls: AbortController[] = []
+
+      const finish = (err: Error | null, text = ''): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(hedgeTimer)
+        req.signal?.removeEventListener('abort', onCallerAbort)
+        ctrls.forEach((c, i) => i !== winner && c.abort())
+        if (err) reject(err)
+        else resolve(text)
+      }
+      const onCallerAbort = (): void => {
+        ctrls.forEach((c) => c.abort())
+        finish(new Error('Cancelled.'))
+      }
+      req.signal?.addEventListener('abort', onCallerAbort)
+
+      const launch = (): boolean => {
+        if (settled || winner !== null || next >= models.length) return false
+        const i = next++
+        const model = models[i]
+        const ctrl = new AbortController()
+        ctrls[i] = ctrl
+        running++
+        let timedOut = false
+        const firstChunkTimer = setTimeout(() => {
+          timedOut = true
+          ctrl.abort()
+        }, FIRST_CHUNK_TIMEOUT_MS)
+        void (async () => {
+          let mine = ''
+          try {
+            const stream = await ai.models.generateContentStream({
+              model,
+              contents,
+              config: {
+                systemInstruction: req.system,
+                temperature: req.temperature ?? 0.6,
+                abortSignal: ctrl.signal,
+                ...(req.thinking ? { thinkingConfig: { thinkingLevel: req.thinking === 'high' ? ThinkingLevel.HIGH : ThinkingLevel.MINIMAL } } : {})
+              }
+            })
+            for await (const chunk of stream) {
+              const t = chunk.text
+              if (!t) continue
+              if (winner === null) {
+                winner = i
+                clearTimeout(firstChunkTimer)
+                clearTimeout(hedgeTimer)
+                ctrls.forEach((c, j) => j !== i && c.abort())
+                if (i > 0) console.warn(`[gemini] answered by ${model} (${models.slice(0, i).join(', ')} too slow or busy)`)
+              }
+              if (winner !== i) return
+              mine += t
+              onDelta(t)
+            }
+            clearTimeout(firstChunkTimer)
+            if (winner === i) return finish(null, mine)
+            if (winner === null) lastErr = new Error('Gemini returned an empty answer.')
+          } catch (err) {
+            clearTimeout(firstChunkTimer)
+            if (winner === i) return finish(new Error(friendlyError(err))) // failed mid-answer
+            if (winner !== null || settled) return
+            const ownAbort = ctrl.signal.aborted && !req.signal?.aborted
+            lastErr = new Error(timedOut || (ownAbort && isAbort(err)) ? BUSY_MESSAGE : friendlyError(err))
+            if (lastErr.message.startsWith(KEY_REJECTED)) return finish(lastErr) // no model will help
+          } finally {
+            running--
+          }
+          // this model failed without winning: bring in the next one now
+          if (!launch() && running === 0 && winner === null) finish(lastErr ?? new Error(BUSY_MESSAGE))
+        })()
+        return true
+      }
+
+      launch()
+      const hedge = (): void => {
+        if (winner === null && !settled && launch()) hedgeTimer = setTimeout(hedge, HEDGE_MS)
+      }
+      hedgeTimer = setTimeout(hedge, HEDGE_MS)
+    })
+  }
+
+  /**
+   * Checks the key. An overloaded or unresponsive model is not a key problem, so it counts as a
+   * pass (Google rejects a bad key straight away, before any capacity check).
+   */
+  async listModels(): Promise<ModelInfo[]> {
+    const apiKey = this.getKey()
+    if (!apiKey) throw new Error('No Gemini API key set. Add one in Settings.')
+    // v1beta: the Live models are only listed there
+    const ai = new GoogleGenAI({ apiKey, httpOptions: { timeout: TEST_TIMEOUT_MS, apiVersion: 'v1beta' } })
+    const out: ModelInfo[] = []
     try {
-      const res = await ai.models.generateContent({ model, contents: 'Reply with OK.', config: { maxOutputTokens: 5 } })
-      void res.text
+      const pager = await ai.models.list({ config: { pageSize: 100 } })
+      for await (const m of pager) {
+        const id = (m.name ?? '').replace(/^models\//, '')
+        if (!id.startsWith('gemini')) continue
+        out.push({ id, displayName: m.displayName ?? id, actions: m.supportedActions ?? [] })
+      }
     } catch (err) {
       throw new Error(friendlyError(err))
+    }
+    return out
+  }
+
+  async test(model: string): Promise<void> {
+    const ai = this.client(TEST_TIMEOUT_MS)
+    const chain = [...new Set([model, ...FALLBACK_TEXT_MODELS])]
+    for (const m of chain) {
+      try {
+        const res = await ai.models.generateContent({ model: m, contents: 'Reply with OK.', config: { maxOutputTokens: 5 } })
+        void res.text
+        return
+      } catch (err) {
+        const friendly = isAbort(err) ? BUSY_MESSAGE : friendlyError(err)
+        if (friendly !== BUSY_MESSAGE) throw new Error(friendly)
+        console.warn(`[gemini] key check: ${m} busy or slow${m === chain[chain.length - 1] ? ', counting the key as valid' : ', trying the next model'}`)
+      }
     }
   }
 }
@@ -123,17 +264,24 @@ class GeminiLiveStream implements TranscriptionStream {
     }
     this.cb.onState(this.retry > 0 || this.handle ? 'reconnecting' : 'connecting')
     try {
-      const ai = new GoogleGenAI({ apiKey: key })
+      // The Live API only exists on v1beta; SDK 3.x defaults to v1, where every Live handshake is a 404.
+      const ai = new GoogleGenAI({ apiKey: key, httpOptions: { apiVersion: 'v1beta' } })
+      const model = this.getModel()
+      const resumption = this.handle ? { handle: this.handle } : {}
       const session = await ai.live.connect({
-        model: this.getModel(),
-        config: {
-          responseModalities: [Modality.AUDIO],
-          inputAudioTranscription: {},
-          contextWindowCompression: { slidingWindow: {} },
-          sessionResumption: this.handle ? { handle: this.handle } : {},
-          systemInstruction:
-            'You are a silent transcription relay for a live conversation. Never answer, comment or speak. If a reply is required, reply with silence.'
-        },
+        model,
+        config: /transcribe/i.test(model)
+          ? // dedicated transcription model: text only, sends fast interim results
+            { responseModalities: [Modality.TEXT], inputAudioTranscription: {}, sessionResumption: resumption }
+          : // general Live voice model, used only for its input transcription
+            {
+              responseModalities: [Modality.AUDIO],
+              inputAudioTranscription: {},
+              contextWindowCompression: { slidingWindow: {} },
+              sessionResumption: resumption,
+              systemInstruction:
+                'You are a silent transcription relay for a live conversation. Never answer, comment or speak. If a reply is required, reply with silence.'
+            },
         callbacks: {
           onopen: () => {},
           onmessage: (m: LiveServerMessage) => this.onMessage(m),
@@ -180,6 +328,8 @@ class GeminiLiveStream implements TranscriptionStream {
     const sc = m.serverContent
     const text = sc?.inputTranscription?.text
     if (text) this.cb.onText(text)
+    const interim = (sc as { interimInputTranscription?: { text?: string } } | undefined)?.interimInputTranscription?.text
+    if (interim && !text) this.cb.onInterim?.(interim)
     if (sc?.inputTranscription?.finished || sc?.turnComplete) this.cb.onTurnEnd()
     const upd = m.sessionResumptionUpdate
     if (upd?.resumable && upd.newHandle) this.handle = upd.newHandle
